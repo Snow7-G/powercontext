@@ -790,8 +790,9 @@ def _verify_back_retires_held_scope_switch(
 def _verify_failed_restore_loads_requested_view(
     playwright: Any, page: Any, run_requests: list[dict[str, Any]], scopes: tuple[str, str, str]
 ) -> None:
-    # A -> B, then Back's history restore of A fails with a plain-text 503 while B is still mounted.
+    # A#fragment -> B, then Back's history restore of A fails with a plain-text 503 while B is still mounted.
     scope_a, scope_b, _ = scopes
+    page.evaluate("history.replaceState(history.state, '', '#context-preview-form-heading')")
     _pick_scope(page, "Billing Archive")
     _wait_for_scope(page, scope_b)
     held: list[Any] = []
@@ -813,6 +814,7 @@ def _verify_failed_restore_loads_requested_view(
         runs_before = len(run_requests)
         page.evaluate("document.querySelector('[data-preview-query]').value = 'stale draft'")
         page.locator("[data-preview-submit]").click(force=True)
+        page.evaluate("document.querySelector('[data-context-preview-form]').requestSubmit()")
         page.wait_for_timeout(150)
         assert len(run_requests) == runs_before
         assert page.evaluate("document.querySelector('[data-context-preview]').inert") is True
@@ -823,6 +825,7 @@ def _verify_failed_restore_loads_requested_view(
     _wait_for_scope(page, scope_a)
     assert page.evaluate("window.__beforeRestore") is None
     assert f"scope={scope_a}" in page.url
+    assert page.url.endswith("#context-preview-form-heading")
     assert page.evaluate("document.querySelector('[data-context-preview]').inert") is False
     _assert_preview_runs_for(playwright, page, run_requests, scope_a)
     page.go_forward()

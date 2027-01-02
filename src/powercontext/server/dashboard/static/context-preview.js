@@ -290,7 +290,7 @@ limitations under the License.
 
   async function submit(v, event) {
     event.preventDefault();
-    if (v.controller) return;
+    if (v.controller || v.root.inert) return;
     const inputs = readInputs(v);
     const validation = S.validateInputs(inputs, v.config);
     if (!validation.ok) return showFieldErrors(v, validation.errors);
@@ -365,7 +365,7 @@ limitations under the License.
   function restoreFailed(xhr) {
     // The requested view could not be restored in place (lost access, error page, outage): load it for real
     // instead of leaving the previous view under the new address.
-    if (xhr === navigation) window.location.replace(location.href);
+    if (xhr === navigation) window.location.reload();
   }
 
   document.addEventListener('htmx:beforeRequest', event => {
