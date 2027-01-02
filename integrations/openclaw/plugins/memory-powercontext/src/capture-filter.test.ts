@@ -250,6 +250,8 @@ describe("filterOpenClawCaptureText — purely operational messages skipped", ()
     ["indented ack tokens surrounded by blank lines", "\n    HEARTBEAT_OK\n\n    NO_REPLY\n"],
     ["indented ack token followed by a plain ack token", "    HEARTBEAT_OK\n\nHEARTBEAT_OK"],
     ["indented ack tokens split by a message id hint", "    HEARTBEAT_OK\n\n[message_id: 1]\n    NO_REPLY"],
+    ["an indented Current time line", "    Current time: Thu 2026-12-31 14:30 (UTC)"],
+    ["an indented memory host block", "    <powercontext_memory>\n    example\n    </powercontext_memory>"],
   ])("skips %s", (_label, input) => {
     expect(filterOpenClawCaptureText(input)).toBeUndefined();
   });
@@ -443,9 +445,37 @@ describe("filterOpenClawCaptureText — zero false positives on genuine user con
   it.each([
     ["led by a comment line", "    // OpenClaw log:\n    HEARTBEAT_OK\n    NO_REPLY"],
     ["followed by a question", "    HEARTBEAT_OK\n    NO_REPLY\n\nWhat do these two tokens mean?"],
+    ["with a Current time line", "    HEARTBEAT_OK\n    Current time: Thu 2026-12-31 14:30 (UTC)\n\nWhat are these?"],
+    ["with a memory host block", "    <powercontext_memory>\n    example\n    </powercontext_memory>\n\nWhat is this?"],
   ])("preserves a leading indented code block %s", (_label, input) => {
     expect(filterOpenClawCaptureText(input)).toBe(input.trim());
     expect(filterOpenClawCaptureText(`[message_id: 1]\n${input}`)).toBe(input.trim());
+  });
+
+  it.each([
+    ["a plain ack token", "    HEARTBEAT_OK\nHEARTBEAT_OK\nWhat?", "What?"],
+    ["a blank-separated plain ack token", "    HEARTBEAT_OK\n\nHEARTBEAT_OK\n\nWhat?", "What?"],
+    ["a host envelope", "    HEARTBEAT_OK\n[Thu 2026-12-31 10:05 UTC] I like coffee.", "I like coffee."],
+  ])("drops buffered indented noise ended by %s", (_label, input, expected) => {
+    expect(filterOpenClawCaptureText(input)).toBe(expected);
+  });
+
+  it("treats a tab-indented fence as indented code, not a fence", () => {
+    expect(filterOpenClawCaptureText("\t```text\n\tHEARTBEAT_OK\n\nWhat is this?\nNO_REPLY")).toBe(
+      "```text\n\tHEARTBEAT_OK\n\nWhat is this?",
+    );
+  });
+
+  it("does not unwrap chat history when the leading history marker is indented", () => {
+    const input = [
+      "    [Chat messages since your last reply - for context]",
+      "    Alice: hi",
+      "",
+      "[Current message - respond to this]",
+      "What do these markers mean?",
+    ].join("\n");
+
+    expect(filterOpenClawCaptureText(input)).toBe(input.trim());
   });
 
   it("opens an indented code block when a stripped host line sits between the blank line and the code", () => {

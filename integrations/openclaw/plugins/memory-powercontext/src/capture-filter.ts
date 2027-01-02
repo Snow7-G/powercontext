@@ -68,7 +68,7 @@ const ISO_TIMESTAMP_RE = new RegExp(`^${ISO_TIMESTAMP_PATTERN}$`);
 const POSIX_SIGNAL_RE = /^SIG[A-Z0-9]+$/;
 const MACHINE_TOKEN_RE = /^[A-Za-z0-9_.:/@-]{1,128}$/;
 
-const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/;
 const INDENTED_CODE_RE = /^(?: {0,3}\t| {4})/;
 const LEADING_TIMESTAMP_PREFIX_RE = new RegExp(
   `^\\[(?:${WEEKDAY_SHORT})[ \\t]+\\d{4}-\\d{2}-\\d{2}[ \\t]+\\d{2}:\\d{2}(?::\\d{2})?(?:[ \\t]+[^\\]\\r\\n]{1,32})?\\][ \\t]*`,
@@ -342,7 +342,11 @@ function skipContiguousNonBlank(lines: string[], start: number): number {
 /** Unwrap OpenClaw chat-history wrappers only when anchored at the first non-blank line; slice after the last marker. */
 function unwrapChatHistoryWrapper(lines: string[]): { lines: string[]; modified: boolean } {
   const firstNonBlank = lines.findIndex((line) => line.trim() !== "");
-  if (firstNonBlank === -1 || !HISTORY_CONTEXT_MARKERS.has(lines[firstNonBlank]!.trim())) {
+  if (
+    firstNonBlank === -1
+    || INDENTED_CODE_RE.test(lines[firstNonBlank]!)
+    || !HISTORY_CONTEXT_MARKERS.has(lines[firstNonBlank]!.trim())
+  ) {
     return { lines, modified: false };
   }
   let fence: FenceState | undefined;
@@ -541,6 +545,14 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
   const markRemoved = () => {
     modified = true;
     if (emittedContent) removedSinceLastKept = true;
+    else leadingIndented.length = 0;
+  };
+
+  // Before user content, buffer stripped lines that all form an indented code block; otherwise drop them.
+  const removeOrBufferLeading = (removed: string[]) => {
+    const nonBlank = removed.filter((line) => line.trim());
+    if (!emittedContent && nonBlank.every((line) => INDENTED_CODE_RE.test(line))) leadingIndented.push(...removed);
+    else markRemoved();
   };
 
   const flushPendingBlanks = () => {
@@ -590,8 +602,8 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
     // 3. Multi-line OpenClaw / PowerContext host blocks.
     const blockEnd = matchRemovableHostBlockEnd(lines, i);
     if (blockEnd !== -1) {
+      removeOrBufferLeading(lines.slice(i, blockEnd + 1));
       i = blockEnd;
-      markRemoved();
       continue;
     }
 
@@ -602,6 +614,7 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
       if (stripped.stripped) {
         candidateLine = stripped.line;
         modified = true;
+        leadingIndented.length = 0;
       }
     }
     const candidateTrimmed = candidateLine.trim();
@@ -622,17 +635,18 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
 
     // 6. Standalone host `Current time:` line (+ optional immediate `Reference UTC:` line).
     if (CURRENT_TIME_LINE_RE.test(candidateTrimmed)) {
+      const removed = [candidateLine];
       if (i + 1 < lines.length && REFERENCE_UTC_LINE_RE.test(lines[i + 1]!.trim())) {
         i += 1;
+        removed.push(lines[i]!);
       }
-      markRemoved();
+      removeOrBufferLeading(removed);
       continue;
     }
 
     // 7. Standalone operational notices (ack tokens, delivery hints, tool status lines, diagnostics).
     if (isOperationalStandaloneLine(candidateTrimmed)) {
-      if (!emittedContent && INDENTED_CODE_RE.test(candidateLine)) leadingIndented.push(candidateLine);
-      else markRemoved();
+      removeOrBufferLeading([candidateLine]);
       continue;
     }
 
