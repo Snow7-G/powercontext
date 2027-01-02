@@ -68,8 +68,10 @@ type LatchedCaptureDecision = {
   text: string
 }
 
+// `compacting` holds, oldest first, the latches of prompts in pre-prompt compaction. `pending` holds the latest idle input,
+// which agent_end discards if it neither entered compaction nor reached before_agent_start.
 type LatchedCaptureSlots = {
-  compacting?: LatchedCaptureDecision
+  compacting: LatchedCaptureDecision[]
   pending?: LatchedCaptureDecision
 }
 
@@ -78,8 +80,8 @@ const latchedCaptureDecisions = new WeakMap<PluginRuntime, LatchedCaptureSlots>(
 export function latchPromptCapture(runtime: PluginRuntime, value: string, text: string): void {
   const id = sessionId(value)
   const shouldCapture = promptCaptureState(runtime, id) === 'active'
-  const slots = latchedCaptureDecisions.get(runtime) ?? {}
-  slots.pending = { sessionId: id, shouldCapture, text: text.trim() }
+  const slots = latchedCaptureDecisions.get(runtime) ?? { compacting: [] }
+  slots.pending = { sessionId: id, shouldCapture, text }
   latchedCaptureDecisions.set(runtime, slots)
 }
 
@@ -89,8 +91,8 @@ export function promotePromptCaptureForCompaction(runtime: PluginRuntime, reason
     return
   }
   const slots = latchedCaptureDecisions.get(runtime)
-  if (!slots?.pending || slots.compacting) return
-  slots.compacting = slots.pending
+  if (!slots?.pending) return
+  slots.compacting.push(slots.pending)
   delete slots.pending
 }
 
@@ -98,40 +100,34 @@ export function clearPendingPromptCapture(runtime: PluginRuntime): void {
   const slots = latchedCaptureDecisions.get(runtime)
   if (!slots) return
   delete slots.pending
-  if (!slots.compacting) latchedCaptureDecisions.delete(runtime)
+  if (slots.compacting.length === 0) latchedCaptureDecisions.delete(runtime)
 }
 
 export function clearLatchedPromptCapture(runtime: PluginRuntime): void {
   latchedCaptureDecisions.delete(runtime)
 }
 
-// Between `input` and before_agent_start, Pi rewrites only slash-prefixed text (skill commands and prompt templates).
+// Between `input` and before_agent_start, Pi 0.82 never trims the text and rewrites it only when it starts with '/'
+// (skill commands and prompt templates).
 function matchRank(decision: LatchedCaptureDecision, prompt: string): number {
   if (decision.text === prompt) return 2
   return decision.text.startsWith('/') ? 1 : 0
 }
 
-// before_agent_start carries no input identity, and either of two concurrent prompts can start first after pre-prompt
-// compaction, so the text decides. When it cannot, neither prompt is captured unless both inputs were latched active.
-function takeConcurrentDecision(
-  slots: LatchedCaptureSlots,
-  compacting: LatchedCaptureDecision,
-  pending: LatchedCaptureDecision,
-  prompt: string,
-): boolean {
-  const compactingRank = matchRank(compacting, prompt)
-  const pendingRank = matchRank(pending, prompt)
-  delete slots.pending
-  if (compactingRank > pendingRank) {
-    // The other prompt is still in its own pre-prompt compaction; this slot keeps its latch past this agent_end.
-    slots.compacting = pending
-    return compacting.shouldCapture
-  }
-  if (compactingRank === pendingRank && pendingRank < 2) {
-    compacting.shouldCapture &&= pending.shouldCapture
-    return compacting.shouldCapture
-  }
-  return pending.shouldCapture
+// before_agent_start carries no input identity, and concurrent prompts can start in any order after pre-prompt
+// compaction, so the text picks the latch. Latches it cannot tell apart are captured only if all were latched active.
+function takeDecision(slots: LatchedCaptureSlots, prompt: string): boolean | undefined {
+  const candidates = slots.pending ? [...slots.compacting, slots.pending] : slots.compacting
+  if (candidates.length === 0) return undefined
+  const ranks = candidates.map((decision) => matchRank(decision, prompt))
+  const best = Math.max(...ranks)
+  const tied = candidates.filter((_, index) => ranks[index] === best)
+  const shouldCapture = tied.every((decision) => decision.shouldCapture)
+  for (const decision of tied) decision.shouldCapture = shouldCapture
+  // Prefer taking the pending latch: agent_end discards it, while a compacting latch must outlive this turn.
+  if (slots.pending && tied.includes(slots.pending)) delete slots.pending
+  else slots.compacting.splice(slots.compacting.indexOf(tied[0]), 1)
+  return shouldCapture
 }
 
 function consumePromptCaptureDecision(runtime: PluginRuntime, value: string, prompt: string): boolean {
@@ -139,20 +135,12 @@ function consumePromptCaptureDecision(runtime: PluginRuntime, value: string, pro
   const slots = latchedCaptureDecisions.get(runtime)
   if (!slots) return promptCaptureState(runtime, id) === 'active'
 
-  if (slots.compacting && slots.compacting.sessionId !== id) delete slots.compacting
-  if (slots.pending && slots.pending.sessionId !== id) delete slots.pending
+  // Latches from another session are stale.
+  slots.compacting = slots.compacting.filter((decision) => decision.sessionId === id)
+  if (slots.pending?.sessionId !== id) delete slots.pending
 
-  let shouldCapture: boolean | undefined
-  const { compacting, pending } = slots
-  if (compacting && pending) {
-    shouldCapture = takeConcurrentDecision(slots, compacting, pending, prompt.trim())
-  } else {
-    shouldCapture = (compacting ?? pending)?.shouldCapture
-    delete slots.compacting
-    delete slots.pending
-  }
-
-  if (!slots.compacting && !slots.pending) latchedCaptureDecisions.delete(runtime)
+  const shouldCapture = takeDecision(slots, prompt)
+  if (slots.compacting.length === 0 && !slots.pending) latchedCaptureDecisions.delete(runtime)
   return shouldCapture ?? promptCaptureState(runtime, id) === 'active'
 }
 
@@ -189,7 +177,7 @@ export async function recallBeforeAgentStart(input: BeforeAgentStartInput): Prom
   const { promptRecall } = input.runtime.config
   // Use the decision latched when Pi received the input (before pre-prompt compaction), or live state when called directly.
   // A pause or resume during compaction, Scope resolution, or recall only affects subsequent inputs.
-  const shouldCapture = consumePromptCaptureDecision(input.runtime, input.sessionId, prompt)
+  const shouldCapture = consumePromptCaptureDecision(input.runtime, input.sessionId, input.prompt)
   if (!prompt || (!promptRecall && !shouldCapture)) return undefined
 
   let scopeId: string

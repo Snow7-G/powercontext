@@ -118,6 +118,20 @@ function flushProgress(currentCursor: number, remainingWork = false): Record<str
   }
 }
 
+/** Stubs a PowerContext server that accepts captures, and returns the captured contents in order. */
+function stubCaptureServer(): string[] {
+  const captured: string[] = []
+  vi.stubGlobal('fetch', scopeAwareFetch(async (url, init) => {
+    if (url.endsWith('/v1/sources/content')) {
+      captured.push(JSON.parse(String(init?.body)).content)
+      return Response.json({ position: captured.length }, { status: 202 })
+    }
+    if (url.endsWith('/v1/memory/flush')) return Response.json(flushProgress(captured.length))
+    throw new Error(`unexpected request: ${url}`)
+  }))
+  return captured
+}
+
 afterEach(() => {
   resetPausedPromptCaptures()
   vi.unstubAllEnvs()
@@ -1012,6 +1026,95 @@ describe('PowerContext Pi extension', () => {
     await emit('agent_end')
 
     expect(captured).toEqual(['B1 active before compaction', 'B2 active before compaction', 'C3 active after resume'])
+  })
+
+  it('matches concurrent inputs by their untrimmed text and captures none of identical ones unless all were active', async () => {
+    vi.stubEnv('POWERCONTEXT_PI_PROMPT_RECALL', 'false')
+    const captured = stubCaptureServer()
+    const { pc, input, prompt, emit } = captureSession()
+    const proposal = 'What if we moved to Thursday?'
+    const race = async (first: string, toggle: string, second: string) => {
+      await input(first)
+      await emit('session_before_compact', { reason: 'threshold' })
+      await pc(toggle)
+      await input(second)
+      await emit('session_before_compact', { reason: 'threshold' })
+      await emit('session_compact', { reason: 'threshold' })
+    }
+    const run = async (...prompts: string[]) => {
+      for (const text of prompts) {
+        await prompt(text)
+        await emit('agent_end')
+      }
+    }
+
+    // Pi expands only text that starts with '/', so paused ' /proposal' reaches before_agent_start verbatim.
+    await pc('capture pause')
+    await race(' /proposal', 'capture resume', '/proposal')
+    await run(' /proposal', proposal)
+    await pc('capture pause')
+    await race(' /proposal', 'capture resume', '/proposal')
+    await run(proposal, ' /proposal')
+
+    // Identical text submitted paused and then active cannot be told apart, so neither is captured; both active are.
+    await pc('capture pause')
+    await race('Continue', 'capture resume', 'Continue')
+    await run('Continue', 'Continue')
+    await race('Continue', 'capture resume', 'Continue')
+    await run('Continue', 'Continue')
+
+    expect(captured).toEqual([proposal, proposal, 'Continue', 'Continue'])
+  })
+
+  it('keeps the decision of every prompt in concurrent pre-prompt compaction in any start order', async () => {
+    vi.stubEnv('POWERCONTEXT_PI_PROMPT_RECALL', 'false')
+    const captured = stubCaptureServer()
+    const { pc, input, prompt, emit } = captureSession()
+    const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+    const expected: string[] = []
+
+    for (const [round, order] of orders.entries()) {
+      // Active B, paused template C1 and active C2 each enter their own pre-prompt compaction.
+      const inputs: Array<[string, string]> = [[`B${round} active`, 'capture pause'], [`/c1-${round}`, 'capture resume'], [`C2-${round} active`, '']]
+      for (const [text, toggle] of inputs) {
+        await input(text)
+        await emit('session_before_compact', { reason: 'threshold' })
+        if (toggle) await pc(toggle)
+      }
+      await emit('session_compact', { reason: 'threshold' })
+      const started = [`B${round} active`, `C1-${round} paused template, expanded`, `C2-${round} active`]
+      for (const index of order) {
+        await prompt(started[index])
+        await emit('agent_end')
+        if (index !== 1) expected.push(started[index])
+      }
+    }
+
+    expect(captured).toEqual(expected)
+  })
+
+  it('discards a pending input that never started once the compacting prompt ends', async () => {
+    vi.stubEnv('POWERCONTEXT_PI_PROMPT_RECALL', 'false')
+    const captured = stubCaptureServer()
+    const { pc, input, prompt, emit } = captureSession()
+
+    // Paused '/cmd' arrives while active B compacts and never reaches before_agent_start.
+    await input('B active before compaction')
+    await emit('session_before_compact', { reason: 'threshold' })
+    await pc('capture pause')
+    await input('/cmd')
+    await prompt('B active before compaction')
+    await emit('agent_end')
+
+    // Its paused latch must not outlive B's turn and fail later active templates closed.
+    await pc('capture resume')
+    for (const expanded of ['Standup notes', 'Proposal notes']) {
+      await input('/template')
+      await prompt(expanded)
+      await emit('agent_end')
+    }
+
+    expect(captured).toEqual(['B active before compaction', 'Standup notes', 'Proposal notes'])
   })
 
   it('clears stale pending capture latches on manual compaction', async () => {
