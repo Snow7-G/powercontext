@@ -36,12 +36,14 @@ class PiHost:
         environment: dict[str, str],
         *,
         persist_session: bool = False,
+        prompt_template: Path | None = None,
     ) -> None:
         self.messages: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.events: list[dict[str, Any]] = []
         self.confirmations: list[str] = []
         self.allowed = {"create_work_contract", "capture_content_source", "handoff_current_work", "commit_handoff"}
         session_args = [] if persist_session else ["--no-session"]
+        template_args = [] if prompt_template is None else ["--prompt-template", str(prompt_template)]
         self.process = subprocess.Popen(
             [
                 node,
@@ -52,6 +54,7 @@ class PiHost:
                 "--no-extensions",
                 "--no-skills",
                 "--no-prompt-templates",
+                *template_args,
                 "--no-context-files",
                 "--provider",
                 "continuity",

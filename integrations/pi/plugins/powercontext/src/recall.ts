@@ -105,6 +105,35 @@ export function clearLatchedPromptCapture(runtime: PluginRuntime): void {
   latchedCaptureDecisions.delete(runtime)
 }
 
+// Between `input` and before_agent_start, Pi rewrites only slash-prefixed text (skill commands and prompt templates).
+function matchRank(decision: LatchedCaptureDecision, prompt: string): number {
+  if (decision.text === prompt) return 2
+  return decision.text.startsWith('/') ? 1 : 0
+}
+
+// before_agent_start carries no input identity, and either of two concurrent prompts can start first after pre-prompt
+// compaction, so the text decides. When it cannot, neither prompt is captured unless both inputs were latched active.
+function takeConcurrentDecision(
+  slots: LatchedCaptureSlots,
+  compacting: LatchedCaptureDecision,
+  pending: LatchedCaptureDecision,
+  prompt: string,
+): boolean {
+  const compactingRank = matchRank(compacting, prompt)
+  const pendingRank = matchRank(pending, prompt)
+  delete slots.pending
+  if (compactingRank > pendingRank) {
+    // The other prompt is still in its own pre-prompt compaction; this slot keeps its latch past this agent_end.
+    slots.compacting = pending
+    return compacting.shouldCapture
+  }
+  if (compactingRank === pendingRank && pendingRank < 2) {
+    compacting.shouldCapture &&= pending.shouldCapture
+    return compacting.shouldCapture
+  }
+  return pending.shouldCapture
+}
+
 function consumePromptCaptureDecision(runtime: PluginRuntime, value: string, prompt: string): boolean {
   const id = sessionId(value)
   const slots = latchedCaptureDecisions.get(runtime)
@@ -113,26 +142,18 @@ function consumePromptCaptureDecision(runtime: PluginRuntime, value: string, pro
   if (slots.compacting && slots.compacting.sessionId !== id) delete slots.compacting
   if (slots.pending && slots.pending.sessionId !== id) delete slots.pending
 
-  let decision: LatchedCaptureDecision | undefined
-  const normalized = prompt.trim()
-  if (slots.compacting && slots.pending) {
-    if (slots.pending.text === normalized && slots.compacting.text !== normalized) {
-      decision = slots.pending
-      delete slots.pending
-    } else {
-      decision = slots.compacting
-      delete slots.compacting
-    }
-  } else if (slots.compacting) {
-    decision = slots.compacting
+  let shouldCapture: boolean | undefined
+  const { compacting, pending } = slots
+  if (compacting && pending) {
+    shouldCapture = takeConcurrentDecision(slots, compacting, pending, prompt.trim())
+  } else {
+    shouldCapture = (compacting ?? pending)?.shouldCapture
     delete slots.compacting
-  } else if (slots.pending) {
-    decision = slots.pending
     delete slots.pending
   }
 
   if (!slots.compacting && !slots.pending) latchedCaptureDecisions.delete(runtime)
-  return decision ? decision.shouldCapture : promptCaptureState(runtime, id) === 'active'
+  return shouldCapture ?? promptCaptureState(runtime, id) === 'active'
 }
 
 export interface BeforeAgentStartInput {

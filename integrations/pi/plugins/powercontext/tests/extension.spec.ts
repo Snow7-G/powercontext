@@ -906,12 +906,12 @@ describe('PowerContext Pi extension', () => {
 
     // Pause -> B enters pre-prompt compaction -> resume -> C arrives before before_agent_start(B) (B-first ordering).
     await pc('capture pause')
-    await input('B1 paused before compaction')
+    await input('/b1-template')
     await emit('session_before_compact', { reason: 'threshold' })
     await pc('capture resume')
     await input('C1 queued after resume')
     await emit('session_compact', { reason: 'threshold' })
-    await prompt('B1 paused before compaction (expanded)')
+    await prompt('B1 paused prompt template, expanded')
     await prompt('C1 queued after resume')
     await emit('agent_end')
 
@@ -955,6 +955,63 @@ describe('PowerContext Pi extension', () => {
       'B3 active before compaction',
       'B4 active before compaction',
     ])
+  })
+
+  it('keeps each concurrent input decision across prompt template expansion in either start order', async () => {
+    vi.stubEnv('POWERCONTEXT_PI_PROMPT_RECALL', 'false')
+    const captured: string[] = []
+    vi.stubGlobal('fetch', scopeAwareFetch(async (url, init) => {
+      if (url.endsWith('/v1/sources/content')) {
+        captured.push(JSON.parse(String(init?.body)).content)
+        return Response.json({ position: captured.length }, { status: 202 })
+      }
+      if (url.endsWith('/v1/memory/flush')) {
+        return Response.json(flushProgress(captured.length))
+      }
+      throw new Error(`unexpected request: ${url}`)
+    }))
+    const { pc, input, prompt, emit } = captureSession()
+    const proposal = 'What if we moved to Thursday?'
+    // Pi 0.82.1 runs the second idle prompt's own pre-prompt compaction, which completes first here.
+    const race = async (first: string, second: string, toggle: string) => {
+      await input(first)
+      await emit('session_before_compact', { reason: 'threshold' })
+      await pc(toggle)
+      await input(second)
+      await emit('session_before_compact', { reason: 'threshold' })
+      await emit('session_compact', { reason: 'threshold' })
+    }
+
+    // Active B compacts, pause, /proposal expands and starts first: only B is captured.
+    await race('B1 active before compaction', '/proposal', 'capture pause')
+    await prompt(proposal)
+    await emit('agent_end')
+    await prompt('B1 active before compaction')
+    await emit('agent_end')
+
+    // Same inputs, but B starts first: /proposal keeps its paused latch past B's agent_end.
+    await pc('capture resume')
+    await race('B2 active before compaction', '/proposal', 'capture pause')
+    await prompt('B2 active before compaction')
+    await emit('agent_end')
+    await prompt(proposal)
+    await emit('agent_end')
+
+    // Paused template B compacts, resume, plain C starts first: only C is captured.
+    await race('/standup', 'C3 active after resume', 'capture resume')
+    await prompt('C3 active after resume')
+    await emit('agent_end')
+    await prompt('Standup notes while paused')
+    await emit('agent_end')
+
+    // Two expanded templates cannot be told apart, so neither is captured unless both were active.
+    await race('/standup', '/proposal', 'capture pause')
+    await prompt(proposal)
+    await emit('agent_end')
+    await prompt('Standup notes while active')
+    await emit('agent_end')
+
+    expect(captured).toEqual(['B1 active before compaction', 'B2 active before compaction', 'C3 active after resume'])
   })
 
   it('clears stale pending capture latches on manual compaction', async () => {

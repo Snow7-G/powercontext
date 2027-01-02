@@ -138,7 +138,7 @@ class PiStack:
     scope_id: str
     diagnostics: Path
 
-    def open(self, *, persist_session: bool = False, **settings: str) -> PiHost:
+    def open(self, *, persist_session: bool = False, prompt_template: Path | None = None, **settings: str) -> PiHost:
         """Start a Pi process, which is also a new Pi session."""
         return PiHost(
             self.node,
@@ -147,6 +147,7 @@ class PiStack:
             self.workspace,
             {**self.environment, **settings},
             persist_session=persist_session,
+            prompt_template=prompt_template,
         )
 
     def memories(self) -> dict[str, dict[str, Any]]:
@@ -376,6 +377,31 @@ def test_pi_capture_pause_retains_decision_when_resumed_during_pre_prompt_compac
     assert sorted(pi_stack.sources()) == sorted([prompt_a, prompt_c])
 
 
+def _run_second_prompt_while_first_compacts(
+    pi_stack: PiStack, host: PiHost, first: str, second: str, toggle: str
+) -> None:
+    """Hold the first prompt's pre-prompt compaction summary, toggle capture, and let the second prompt finish first."""
+    pi_stack.summary_gate.armed = True
+    before_first = len(host.events)
+    host.send({"id": "first-compacting", "type": "prompt", "message": first})
+    deadline = time.monotonic() + 90
+    while not any(event.get("type") == "compaction_start" for event in host.events[before_first:]):
+        host.next(deadline)
+    assert pi_stack.summary_gate.reached.wait(timeout=30), "compaction_summary_gate_not_reached"
+
+    host.request("prompt", message=toggle)
+    pi_stack.model.streamed_prompt_tokens = None
+    before_second = len(host.events)
+    host.send({"id": "second-concurrent", "type": "prompt", "message": second})
+    while not any(event.get("type") == "agent_end" for event in host.events[before_second:]):
+        host.next(deadline)
+
+    after_second = len(host.events)
+    pi_stack.summary_gate.released.set()
+    while not any(event.get("type") == "agent_end" for event in host.events[after_second:]):
+        host.next(deadline)
+
+
 def test_pi_capture_pause_isolates_concurrent_prompt_during_pre_prompt_compaction(pi_stack: PiStack) -> None:
     prompt_a = "Alpha prompt submitted before pause"
     prompt_b = "Beta prompt submitted while paused before concurrent compaction"
@@ -386,28 +412,7 @@ def test_pi_capture_pause_isolates_concurrent_prompt_during_pre_prompt_compactio
         host.prompt(prompt_a)
         host.request("set_auto_compaction", enabled=True)
         host.request("prompt", message="/pc capture pause")
-
-        # Hold prompt B's compaction summary so a resumed prompt C arrives while B is still compacting.
-        pi_stack.summary_gate.armed = True
-        before_b = len(host.events)
-        host.send({"id": "prompt-b-compaction", "type": "prompt", "message": prompt_b})
-        deadline = time.monotonic() + 90
-        while not any(event.get("type") == "compaction_start" for event in host.events[before_b:]):
-            host.next(deadline)
-        assert pi_stack.summary_gate.reached.wait(timeout=30), "compaction_summary_gate_not_reached"
-
-        # Resume and submit C concurrently before releasing B's compaction summary.
-        host.request("prompt", message="/pc capture resume")
-        pi_stack.model.streamed_prompt_tokens = None
-        before_c = len(host.events)
-        host.send({"id": "prompt-c-concurrent", "type": "prompt", "message": prompt_c})
-        while not any(event.get("type") == "agent_end" for event in host.events[before_c:]):
-            host.next(deadline)
-
-        after_c = len(host.events)
-        pi_stack.summary_gate.released.set()
-        while not any(event.get("type") == "agent_end" for event in host.events[after_c:]):
-            host.next(deadline)
+        _run_second_prompt_while_first_compacts(pi_stack, host, prompt_b, prompt_c, "/pc capture resume")
     finally:
         host.close()
 
@@ -419,6 +424,40 @@ def test_pi_capture_pause_isolates_concurrent_prompt_during_pre_prompt_compactio
     ])
     assert [r["request"]["content"] for r in requests if r["path"] == "/v1/sources/content"] == [prompt_a, prompt_c]
     assert sorted(pi_stack.sources()) == sorted([prompt_a, prompt_c])
+
+
+def test_pi_capture_pause_keeps_a_paused_template_prompt_out_when_it_starts_first(
+    pi_stack: PiStack, tmp_path: Path
+) -> None:
+    prompt_a = "Alpha prompt submitted while active"
+    prompt_b = "Beta prompt submitted while active before automatic compaction"
+    proposal = "What if we moved to Thursday?"
+    template = tmp_path / "proposal.md"
+    template.write_text(proposal, encoding="utf-8")
+    pi_stack.model.streamed_prompt_tokens = 60_000
+    host = pi_stack.open(prompt_template=template)
+    try:
+        host.prompt(prompt_a)
+        host.request("set_auto_compaction", enabled=True)
+        # Pi expands /proposal after the input event; the paused expansion starts before the compacting prompt B.
+        _run_second_prompt_while_first_compacts(pi_stack, host, prompt_b, "/proposal", "/pc capture pause")
+    finally:
+        host.close()
+
+    started = [
+        event["message"]["content"][0]["text"]
+        for event in host.events
+        if event.get("type") == "message_start" and event["message"].get("role") == "user"
+    ]
+    assert started == [prompt_a, proposal, prompt_b]
+    requests = pi_stack.wire.arrivals
+    assert sorted(r["request"]["query"] for r in requests if r["path"] == "/v1/context/prepare") == sorted([
+        prompt_a,
+        prompt_b,
+        proposal,
+    ])
+    assert [r["request"]["content"] for r in requests if r["path"] == "/v1/sources/content"] == [prompt_a, prompt_b]
+    assert sorted(pi_stack.sources()) == sorted([prompt_a, prompt_b])
 
 
 def test_pi_capture_pause_persists_across_session_switch_in_same_process(pi_stack: PiStack) -> None:
