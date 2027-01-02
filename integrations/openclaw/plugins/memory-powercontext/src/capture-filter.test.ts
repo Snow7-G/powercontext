@@ -248,6 +248,8 @@ describe("filterOpenClawCaptureText — purely operational messages skipped", ()
     ["space-indented HEARTBEAT_OK", "    HEARTBEAT_OK"],
     ["tab-indented NO_REPLY", "\tNO_REPLY"],
     ["indented ack tokens surrounded by blank lines", "\n    HEARTBEAT_OK\n\n    NO_REPLY\n"],
+    ["indented ack token followed by a plain ack token", "    HEARTBEAT_OK\n\nHEARTBEAT_OK"],
+    ["indented ack tokens split by a message id hint", "    HEARTBEAT_OK\n\n[message_id: 1]\n    NO_REPLY"],
   ])("skips %s", (_label, input) => {
     expect(filterOpenClawCaptureText(input)).toBeUndefined();
   });
@@ -436,6 +438,39 @@ describe("filterOpenClawCaptureText — zero false positives on genuine user con
   ])("preserves operational markers inside %s Markdown indented code blocks", (_label, input) => {
     expect(filterOpenClawCaptureText(input)).toBe(input);
     expect(filterOpenClawCaptureText(`[message_id: m1]\n${input}`)).toBe(input);
+  });
+
+  it.each([
+    ["led by a comment line", "    // OpenClaw log:\n    HEARTBEAT_OK\n    NO_REPLY"],
+    ["followed by a question", "    HEARTBEAT_OK\n    NO_REPLY\n\nWhat do these two tokens mean?"],
+  ])("preserves a leading indented code block %s", (_label, input) => {
+    expect(filterOpenClawCaptureText(input)).toBe(input.trim());
+    expect(filterOpenClawCaptureText(`[message_id: 1]\n${input}`)).toBe(input.trim());
+  });
+
+  it("opens an indented code block when a stripped host line sits between the blank line and the code", () => {
+    expect(filterOpenClawCaptureText("Please explain:\n\n[message_id: m1]\n    HEARTBEAT_OK\n    NO_REPLY")).toBe(
+      "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY",
+    );
+  });
+
+  it("still strips a plain ack token after an indented code block", () => {
+    expect(filterOpenClawCaptureText("Please explain:\n\n    HEARTBEAT_OK\n\nHEARTBEAT_OK")).toBe(
+      "Please explain:\n\n    HEARTBEAT_OK",
+    );
+  });
+
+  it("ignores an indented current-message marker when unwrapping chat history", () => {
+    const input = [
+      "[Chat messages since your last reply - for context]",
+      "Alice: hi",
+      "[Current message - respond to this]",
+      "Please explain this marker:",
+      "",
+      "    [Current message - respond to this]",
+    ].join("\n");
+
+    expect(filterOpenClawCaptureText(input)).toBe("Please explain this marker:\n\n    [Current message - respond to this]");
   });
 
   it("preserves operational markers inside tilde fenced code blocks", () => {

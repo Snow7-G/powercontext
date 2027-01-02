@@ -358,7 +358,7 @@ function unwrapChatHistoryWrapper(lines: string[]): { lines: string[]; modified:
       fence = opened;
       continue;
     }
-    if (CURRENT_MESSAGE_MARKERS.has(line.trim())) lastCurrentMarker = i;
+    if (!INDENTED_CODE_RE.test(line) && CURRENT_MESSAGE_MARKERS.has(line.trim())) lastCurrentMarker = i;
   }
   return lastCurrentMarker === -1
     ? { lines, modified: false }
@@ -534,6 +534,8 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
   let emittedContent = false;
   let removedSinceLastKept = false;
   const pendingBlanks: string[] = [];
+  // Leading indented operational lines: kept only if user content follows, so standalone control stays skipped.
+  const leadingIndented: string[] = [];
   const kept: string[] = [];
 
   const markRemoved = () => {
@@ -542,10 +544,7 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
   };
 
   const flushPendingBlanks = () => {
-    if (pendingBlanks.length > 0) {
-      kept.push(...pendingBlanks);
-      pendingBlanks.length = 0;
-    }
+    kept.push(...leadingIndented.splice(0), ...pendingBlanks.splice(0));
     removedSinceLastKept = false;
   };
 
@@ -563,10 +562,9 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
       quote = advanceQuoteState(rawLine, quote, lines, i);
       continue;
     }
-    // Markdown indented code block: opens only after retained user text and a blank line, so a
-    // standalone indented control message with no preceding prose is still classified below.
+    // Markdown indented code block after retained text and a blank line; leading blocks are handled in 7 and 9.
     if (rawLine.trim()) {
-      if (INDENTED_CODE_RE.test(rawLine) && (indentedCode || (emittedContent && !lines[i - 1]!.trim()))) {
+      if (INDENTED_CODE_RE.test(rawLine) && (indentedCode || pendingBlanks.length > 0)) {
         flushPendingBlanks();
         kept.push(rawLine);
         indentedCode = true;
@@ -583,6 +581,8 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
         } else if (pendingBlanks.length === 0) {
           pendingBlanks.push("");
         }
+      } else if (leadingIndented.length > 0) {
+        leadingIndented.push(rawLine);
       }
       continue;
     }
@@ -631,7 +631,8 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
 
     // 7. Standalone operational notices (ack tokens, delivery hints, tool status lines, diagnostics).
     if (isOperationalStandaloneLine(candidateTrimmed)) {
-      markRemoved();
+      if (!emittedContent && INDENTED_CODE_RE.test(candidateLine)) leadingIndented.push(candidateLine);
+      else markRemoved();
       continue;
     }
 
@@ -642,9 +643,10 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
 
     // 9. Retain user content and track multi-line quotation state.
     flushPendingBlanks();
+    indentedCode = !emittedContent && INDENTED_CODE_RE.test(candidateLine);
     emittedContent = true;
     kept.push(candidateLine);
-    quote = advanceQuoteState(candidateLine, undefined, lines, i);
+    quote = indentedCode ? undefined : advanceQuoteState(candidateLine, undefined, lines, i);
   }
 
   if (!emittedContent) return undefined;

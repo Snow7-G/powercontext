@@ -1726,6 +1726,7 @@ describe("OpenClaw operational message filtering on automatic capture", () => {
       const spaceIndented = "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY";
       const tabIndented = "Please explain:\n\n\tHEARTBEAT_OK\n\tNO_REPLY";
       const blankInsideIndented = "Please explain:\n\n    HEARTBEAT_OK\n\n    NO_REPLY";
+      const leadingIndented = "    HEARTBEAT_OK\n    NO_REPLY\n\nWhat do these two tokens mean?";
 
       await run("run-enveloped-fence", envelopedFence);
       await run("run-user-tool-json", userToolJson);
@@ -1735,6 +1736,8 @@ describe("OpenClaw operational message filtering on automatic capture", () => {
       await run("run-blank-inside-indented", blankInsideIndented);
       await run("run-standalone-indented-ack", "    HEARTBEAT_OK");
       await run("run-standalone-indented-no-reply", "\n    NO_REPLY\n");
+      await run("run-leading-indented", `[message_id: 1]\n${leadingIndented}`);
+      await run("run-standalone-indented-then-plain-ack", "    HEARTBEAT_OK\n\nHEARTBEAT_OK");
 
       expect(harness.capturedContents).toEqual([
         "User: ```text\nHEARTBEAT_OK\nNO_REPLY\n```",
@@ -1743,6 +1746,7 @@ describe("OpenClaw operational message filtering on automatic capture", () => {
         `User: ${spaceIndented}`,
         `User: ${tabIndented}`,
         `User: ${blankInsideIndented}`,
+        `User: ${leadingIndented.trim()}`,
       ]);
       expect(harness.warnings).toEqual([]);
     },
