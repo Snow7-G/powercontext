@@ -245,6 +245,9 @@ describe("filterOpenClawCaptureText — purely operational messages skipped", ()
       "message id and media attachment hints only",
       "[message_id: msg_12345]\n[media attached: /tmp/img.png (image/png)]",
     ],
+    ["space-indented HEARTBEAT_OK", "    HEARTBEAT_OK"],
+    ["tab-indented NO_REPLY", "\tNO_REPLY"],
+    ["indented ack tokens surrounded by blank lines", "\n    HEARTBEAT_OK\n\n    NO_REPLY\n"],
   ])("skips %s", (_label, input) => {
     expect(filterOpenClawCaptureText(input)).toBeUndefined();
   });
@@ -424,6 +427,15 @@ describe("filterOpenClawCaptureText — zero false positives on genuine user con
     ].join("\n");
 
     expect(filterOpenClawCaptureText(input)).toBe(input);
+  });
+
+  it.each([
+    ["space-indented", "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY"],
+    ["tab-indented", "Please explain:\n\n\tHEARTBEAT_OK\n\tNO_REPLY"],
+    ["blank line inside", "Please explain:\n\n    HEARTBEAT_OK\n\n    NO_REPLY\n\nThanks."],
+  ])("preserves operational markers inside %s Markdown indented code blocks", (_label, input) => {
+    expect(filterOpenClawCaptureText(input)).toBe(input);
+    expect(filterOpenClawCaptureText(`[message_id: m1]\n${input}`)).toBe(input);
   });
 
   it("preserves operational markers inside tilde fenced code blocks", () => {

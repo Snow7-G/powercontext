@@ -69,6 +69,7 @@ const POSIX_SIGNAL_RE = /^SIG[A-Z0-9]+$/;
 const MACHINE_TOKEN_RE = /^[A-Za-z0-9_.:/@-]{1,128}$/;
 
 const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const INDENTED_CODE_RE = /^(?: {0,3}\t| {4})/;
 const LEADING_TIMESTAMP_PREFIX_RE = new RegExp(
   `^\\[(?:${WEEKDAY_SHORT})[ \\t]+\\d{4}-\\d{2}-\\d{2}[ \\t]+\\d{2}:\\d{2}(?::\\d{2})?(?:[ \\t]+[^\\]\\r\\n]{1,32})?\\][ \\t]*`,
 );
@@ -529,6 +530,7 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
   let modified = unwrapped.modified;
   let fence: FenceState | undefined;
   let quote: QuoteState | undefined;
+  let indentedCode = false;
   let emittedContent = false;
   let removedSinceLastKept = false;
   const pendingBlanks: string[] = [];
@@ -560,6 +562,17 @@ export function filterOpenClawCaptureText(rawText: string): string | undefined {
       kept.push(rawLine);
       quote = advanceQuoteState(rawLine, quote, lines, i);
       continue;
+    }
+    // Markdown indented code block: opens only after retained user text and a blank line, so a
+    // standalone indented control message with no preceding prose is still classified below.
+    if (rawLine.trim()) {
+      if (INDENTED_CODE_RE.test(rawLine) && (indentedCode || (emittedContent && !lines[i - 1]!.trim()))) {
+        flushPendingBlanks();
+        kept.push(rawLine);
+        indentedCode = true;
+        continue;
+      }
+      indentedCode = false;
     }
 
     // 2. Blank lines: keep exact spacing between retained user lines; collapse blanks across stripped noise.

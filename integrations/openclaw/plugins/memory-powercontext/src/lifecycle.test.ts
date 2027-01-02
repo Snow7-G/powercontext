@@ -1699,7 +1699,7 @@ describe("OpenClaw operational message filtering on automatic capture", () => {
   );
 
   it.each(["agent_end", "before_compaction"] as const)(
-    "preserves envelope-prefixed fenced examples, substantive tool JSON, and non-host Current time prose on %s",
+    "preserves envelope-prefixed fenced examples, indented code, substantive tool JSON, and non-host Current time prose on %s",
     async (hookName) => {
       const harness = createLifecycleHarness();
       const hook = harness.hooks.get(hookName)!;
@@ -1723,15 +1723,26 @@ describe("OpenClaw operational message filtering on automatic capture", () => {
         "Please remember this preference.",
       ].join("\n");
       const userTimeProse = "Current time: 14:30 (UTC), remind me to call Alice at 15:00 (UTC)";
+      const spaceIndented = "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY";
+      const tabIndented = "Please explain:\n\n\tHEARTBEAT_OK\n\tNO_REPLY";
+      const blankInsideIndented = "Please explain:\n\n    HEARTBEAT_OK\n\n    NO_REPLY";
 
       await run("run-enveloped-fence", envelopedFence);
       await run("run-user-tool-json", userToolJson);
       await run("run-user-time-prose", userTimeProse);
+      await run("run-space-indented", spaceIndented);
+      await run("run-tab-indented", tabIndented);
+      await run("run-blank-inside-indented", blankInsideIndented);
+      await run("run-standalone-indented-ack", "    HEARTBEAT_OK");
+      await run("run-standalone-indented-no-reply", "\n    NO_REPLY\n");
 
       expect(harness.capturedContents).toEqual([
         "User: ```text\nHEARTBEAT_OK\nNO_REPLY\n```",
         `User: ${userToolJson}`,
         `User: ${userTimeProse}`,
+        `User: ${spaceIndented}`,
+        `User: ${tabIndented}`,
+        `User: ${blankInsideIndented}`,
       ]);
       expect(harness.warnings).toEqual([]);
     },
