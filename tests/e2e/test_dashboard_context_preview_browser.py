@@ -722,6 +722,150 @@ def _verify_scope_discovery_session_expiry(
         page.remove_listener("requestfailed", on_run_failed)
 
 
+def _pick_scope(page: Any, title: str) -> None:
+    page.locator(".scope-picker .ts-control").click()
+    page.locator(".scope-picker .ts-dropdown .option", has_text=title).click()
+
+
+def _wait_for_scope(page: Any, scope_id: str) -> None:
+    page.wait_for_function(f"document.querySelector('[data-context-preview]')?.dataset.scope === {scope_id!r}")
+
+
+def _wait_for(page: Any, condition: Any) -> None:
+    deadline = time.monotonic() + 5.0
+    while not condition() and time.monotonic() < deadline:
+        page.wait_for_timeout(20)
+    assert condition()
+
+
+def _assert_preview_runs_for(playwright: Any, page: Any, run_requests: list[dict[str, Any]], scope_id: str) -> None:
+    page.locator("[data-preview-query]").fill("deploy checklist")
+    page.locator("[data-preview-submit]").click()
+    playwright.expect(page.locator("[data-preview-result]")).to_be_visible()
+    assert json.loads(run_requests[-1]["body"])["scope_id"] == scope_id
+    assert "Deploy checklist" in (page.locator("[data-preview-content]").text_content() or "")
+
+
+def _verify_back_retires_held_scope_switch(
+    playwright: Any, page: Any, run_requests: list[dict[str, Any]], scopes: tuple[str, str, str]
+) -> None:
+    # Open A -> switch to B -> pick C (held) -> Back to A -> type a draft -> release C.
+    scope_a, scope_b, scope_c = scopes
+    _pick_scope(page, "Billing Archive")
+    _wait_for_scope(page, scope_b)
+    held: list[Any] = []
+    aborted: list[str] = []
+
+    def hold_scope_c(route: Any) -> None:
+        if f"scope={scope_c}" in route.request.url:
+            held.append(route)
+            return
+        route.continue_()
+
+    def on_failed(req: Any) -> None:
+        if f"scope={scope_c}" in req.url:
+            aborted.append(req.url)
+
+    page.on("requestfailed", on_failed)
+    page.route("**/dashboard/context-preview*", hold_scope_c)
+    try:
+        _pick_scope(page, "Support Runbooks")
+        _wait_for(page, lambda: held)
+        page.go_back()
+        _wait_for_scope(page, scope_a)
+        page.locator("[data-preview-query]").fill("draft for scope A")
+        with suppress(Exception):
+            held[0].continue_()
+        page.wait_for_timeout(300)
+        playwright.expect(page.locator("[data-preview-query]")).to_have_value("draft for scope A")
+        assert f"scope={scope_a}" in page.url
+        _wait_for_scope(page, scope_a)
+        assert aborted
+    finally:
+        page.unroute("**/dashboard/context-preview*", hold_scope_c)
+        page.remove_listener("requestfailed", on_failed)
+    _assert_preview_runs_for(playwright, page, run_requests, scope_a)
+
+
+def _verify_failed_restore_loads_requested_view(
+    playwright: Any, page: Any, run_requests: list[dict[str, Any]], scopes: tuple[str, str, str]
+) -> None:
+    # A -> B, then Back's history restore of A fails with a plain-text 503 while B is still mounted.
+    scope_a, scope_b, _ = scopes
+    _pick_scope(page, "Billing Archive")
+    _wait_for_scope(page, scope_b)
+    held: list[Any] = []
+
+    def hold_restore_a(route: Any) -> None:
+        req = route.request
+        if req.headers.get("hx-history-restore-request") == "true" and f"scope={scope_a}" in req.url:
+            held.append(route)
+            return
+        route.continue_()
+
+    page.route("**/dashboard/context-preview*", hold_restore_a)
+    try:
+        page.evaluate("window.__beforeRestore = true")
+        page.go_back()
+        _wait_for(page, lambda: held)
+        assert f"scope={scope_a}" in page.url
+        assert page.evaluate("document.querySelector('[data-context-preview]').dataset.scope") == scope_b
+        runs_before = len(run_requests)
+        page.evaluate("document.querySelector('[data-preview-query]').value = 'stale draft'")
+        page.locator("[data-preview-submit]").click(force=True)
+        page.wait_for_timeout(150)
+        assert len(run_requests) == runs_before
+        assert page.evaluate("document.querySelector('[data-context-preview]').inert") is True
+        with page.expect_navigation():
+            held[0].fulfill(status=503, headers={"Content-Type": "text/plain"}, body="Service Unavailable")
+    finally:
+        page.unroute("**/dashboard/context-preview*", hold_restore_a)
+    _wait_for_scope(page, scope_a)
+    assert page.evaluate("window.__beforeRestore") is None
+    assert f"scope={scope_a}" in page.url
+    assert page.evaluate("document.querySelector('[data-context-preview]').inert") is False
+    _assert_preview_runs_for(playwright, page, run_requests, scope_a)
+    page.go_forward()
+    _wait_for_scope(page, scope_b)
+    assert f"scope={scope_b}" in page.url
+
+
+def test_context_preview_navigation_races_in_real_chromium(tmp_path: Path) -> None:
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    with _live_dashboard_server(tmp_path) as (base_url, token):
+        scope_a, scope_b, _ = _seed_scope_and_memories(base_url, token)
+        created = httpx.post(
+            f"{base_url}/v1/scopes",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"title": "Support Runbooks", "summary": "Third scope", "idempotency_key": "preview-e2e-scope-c"},
+        )
+        assert created.status_code == 201, created.text
+        scopes = (scope_a, scope_b, created.json()["scope_id"])
+
+        with playwright.sync_playwright() as runtime:
+            browser = _launch_chromium(playwright, runtime)
+            try:
+                page = browser.new_context(viewport={"width": 1366, "height": 900}).new_page()
+                page_errors: list[Any] = []
+                page.on("pageerror", lambda err: page_errors.append(err))
+                run_requests: list[dict[str, Any]] = []
+                page.on(
+                    "request",
+                    lambda req: (
+                        run_requests.append({"url": req.url, "body": req.post_data})
+                        if req.url.endswith("/dashboard/context-preview/run")
+                        else None
+                    ),
+                )
+                _sign_in_to_preview(page, base_url, scope_a, token)
+                _verify_back_retires_held_scope_switch(playwright, page, run_requests, scopes)
+                _verify_failed_restore_loads_requested_view(playwright, page, run_requests, scopes)
+                assert page_errors == []
+            finally:
+                browser.close()
+
+
 def test_context_preview_end_to_end_in_real_chromium(tmp_path: Path) -> None:
     playwright = pytest.importorskip("playwright.sync_api")
 

@@ -24,7 +24,7 @@ limitations under the License.
   const FIELD_SLOTS = {query: 'query', max_bytes: 'budget', families: 'families'};
   const BANNERS = {denied: 'denied_403', not_found: 'not_found', invalid_request: 'invalid_request'};
   let view = null; // {root, config, labels, controller, signature, raw} for the mounted page
-  let historyXhr = null; // latest htmx history-restore request; superseded ones are aborted
+  let navigation = null; // latest #workspace or history-restore XHR; a newer one aborts it so it never lands
 
   const slot = (v, name) => v.root.querySelector(`[data-preview-${name}]`);
   const format = (template, vars) => String(template || '').replace(/\{(\w+)\}/g, (_, key) => String(vars[key] ?? ''));
@@ -353,10 +353,19 @@ limitations under the License.
     if (view) reset(view);
   }
 
-  function abortHistoryXhr() {
-    const xhr = historyXhr;
-    historyXhr = null;
-    xhr?.abort();
+  function track(xhr) {
+    const previous = navigation;
+    navigation = xhr; // Set first: abort() dispatches the superseded request's events synchronously.
+    if (previous !== xhr) previous?.abort();
+    xhr.addEventListener('loadend', () => {
+      if (navigation === xhr) navigation = null;
+    }, {once: true});
+  }
+
+  function restoreFailed(xhr) {
+    // The requested view could not be restored in place (lost access, error page, outage): load it for real
+    // instead of leaving the previous view under the new address.
+    if (xhr === navigation) window.location.replace(location.href);
   }
 
   document.addEventListener('htmx:beforeRequest', event => {
@@ -372,7 +381,7 @@ limitations under the License.
         reset(view);
       }
     }
-    if (navigating && historyXhr && xhr !== historyXhr) abortHistoryXhr();
+    if (navigating) track(xhr);
   });
 
   document.addEventListener('htmx:beforeCleanupElement', event => {
@@ -380,29 +389,17 @@ limitations under the License.
   });
 
   document.addEventListener('htmx:historyCacheMiss', event => {
-    resetView();
-    const xhr = event.detail?.xhr || null;
-    if (historyXhr !== xhr) abortHistoryXhr();
-    historyXhr = xhr;
-    xhr?.addEventListener('loadend', () => {
-      if (historyXhr === xhr) historyXhr = null;
-    }, {once: true});
-  });
-
-  document.addEventListener('htmx:historyCacheMissLoad', event => {
-    if (event.detail?.xhr === historyXhr) historyXhr = null;
-  });
-
-  document.addEventListener('htmx:historyCacheMissLoadError', event => {
-    const xhr = event.detail?.xhr;
-    if (!xhr || xhr !== historyXhr) return;
-    historyXhr = null;
-    resetView();
-    // Lost access or a server-rendered error page: reload so the Dashboard renders sign-in instead of stale content.
-    if (xhr.status === 401 || xhr.status === 403 || xhr.getResponseHeader('X-Dashboard-HTML') === '1') {
-      window.location.replace(location.href);
+    const {xhr} = event.detail;
+    // Until the requested view arrives, the mounted one must not prepare context under the new address.
+    if (view) {
+      reset(view);
+      view.root.inert = true;
     }
+    track(xhr);
+    xhr.addEventListener('error', () => restoreFailed(xhr));
   });
+
+  document.addEventListener('htmx:historyCacheMissLoadError', event => restoreFailed(event.detail.xhr));
 
   document.addEventListener('dashboard:session-expired', () => {
     if (view && !view.root.isConnected) unmount();
