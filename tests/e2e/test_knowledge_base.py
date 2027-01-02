@@ -347,7 +347,7 @@ import pc_knowledge_base.service as _service
 class _FixtureEmbedding:
     dimension = 2
     profile = "fixture-model-v1"
-    def __init__(self, model, cache): pass
+    def __init__(self, model, cache): self.model_name = model
     async def embed(self, values, query=False):
         if query and values == ["offline-query"]:
             raise RuntimeError("model unavailable")

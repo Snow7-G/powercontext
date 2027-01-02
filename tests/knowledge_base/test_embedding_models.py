@@ -369,6 +369,8 @@ def test_profile_matching_mismatch_and_restore_lifecycle(tmp_path):  # noqa: C90
             return FakeReads(self._artifacts.get(scope, {}))
 
     class ControlledEmbedding:
+        model_name = "controlled-model"
+
         def __init__(self, profile: str, dimension: int, *, fail_if_called: bool = False):
             self.profile = profile
             self.dimension = dimension

@@ -284,6 +284,7 @@ class KnowledgeBase:
             "creation_digest": identity(body.model_dump()),
             "chunking": Chunking().model_dump(),
             "embedding_profile": self.embedding.profile,
+            "embedding_model": self.embedding.model_name,
         }
         row = await self.store.add_resource(scope.scope_id, "scope", "settings", value, body.space_scope_id)
         if row["space_scope_id"] != body.space_scope_id or row["value"]["creation_digest"] != value["creation_digest"]:

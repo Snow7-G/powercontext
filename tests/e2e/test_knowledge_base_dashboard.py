@@ -254,6 +254,7 @@ def test_dashboard_keeps_saved_settings_when_reselecting_a_library(tmp_path, sel
                 await expect(frame.get_by_text("配置已保存", exact=True)).to_be_visible()
 
             await select("Settings A")
+            await expect(frame.get_by_text("BAAI/bge-small-zh-v1.5", exact=False)).to_be_visible()
             await configure(360, 300)
             if selection == "another":
                 await select("Settings B")
