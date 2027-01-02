@@ -1129,11 +1129,8 @@ export function MemoryWorkspaceContent({
   const report = nativeContext?.report;
   const [contextBlocked, setContextBlocked] = useState(false);
   const [readAccessDenied, setReadAccessDenied] = useState(false);
-  // Search errors belong to their query. This is the feedback for non-search access denials.
-  const [readAccessError, setReadAccessError] = useState<{
-    error: unknown;
-    canRetryInventory?: boolean;
-  } | null>(null);
+  // Search errors belong to their query. This is the feedback for a detail read.
+  const [readAccessError, setReadAccessError] = useState<unknown>(null);
   const [searchRetry, setSearchRetry] = useState(0);
   // Responses started before access was denied cannot restore private results.
   const readAccessVersion = useRef(0);
@@ -1476,8 +1473,7 @@ export function MemoryWorkspaceContent({
 
   const onInventoryFailure = useCallback(
     (error: unknown) => {
-      if (refreshAfterReadFailure(error, true))
-        setReadAccessError({ error, canRetryInventory: true });
+      if (refreshAfterReadFailure(error, true)) setReadAccessError(error);
     },
     [refreshAfterReadFailure],
   );
@@ -1733,7 +1729,7 @@ export function MemoryWorkspaceContent({
               refreshAfterReadFailure(error, latest) &&
               (latest || !searchTermRef.current)
             ) {
-              setReadAccessError({ error });
+              setReadAccessError(error);
             }
             return;
           }
@@ -2048,7 +2044,7 @@ export function MemoryWorkspaceContent({
       }
     } catch (error) {
       if (!mountedRef.current || access !== readAccessVersion.current) return;
-      if (refreshAfterReadFailure(error, true)) setReadAccessError({ error });
+      if (refreshAfterReadFailure(error, true)) setReadAccessError(error);
       else if (openInEditor) setEditError(error);
       else
         updateForgetFeedback(artifactId, {
@@ -2220,7 +2216,7 @@ export function MemoryWorkspaceContent({
     } catch (error) {
       if (!mountedRef.current || access !== readAccessVersion.current) return;
       if (readingState && refreshAfterReadFailure(error, true)) {
-        setReadAccessError({ error });
+        setReadAccessError(error);
         return;
       }
       updateForgetFeedback(artifactId, { error });
@@ -2507,10 +2503,10 @@ export function MemoryWorkspaceContent({
         >
           {readAccessError != null ? (
             <ErrorFeedback
-              error={readAccessError.error}
+              error={readAccessError}
               language={language}
               action={
-                !searchTerm && canList && readAccessError.canRetryInventory ? (
+                !searchTerm && canList ? (
                   <Button
                     type="button"
                     size="sm"

@@ -38,6 +38,7 @@ import {
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import type {
   AtomicMemoryDetail,
+  AtomicMemoryRecord,
   DesktopState,
   MemorySearchResponse,
 } from "../src/generated/ipc";
@@ -1312,4 +1313,94 @@ describe("Desktop exact revision detail retry", () => {
     ).toBeTruthy();
     expect(panel.queryByRole("button", { name: "重试" })).toBeNull();
   });
+});
+
+describe("Desktop unfiltered inventory access recovery", () => {
+  const privateRow: AtomicMemoryRecord = {
+    artifact: { family: "atomic-memory", artifact_id: "private", revision: 1 },
+    kind: "note",
+    text: "Private inventory memory",
+    state: "active",
+    state_version: 1,
+    merged_into_id: null,
+  };
+  const freshRow: AtomicMemoryRecord = {
+    ...privateRow,
+    artifact: { ...privateRow.artifact, artifact_id: "fresh" },
+    text: "Freshly listed memory",
+  };
+  const inventoryOnly = ["list_atomic_memories", "get_artifact_revision"];
+
+  test.each([
+    ["denied detail read", [{ code: "forbidden" }], inventoryOnly],
+    [
+      "denied detail retry after timeout",
+      [{ code: "timeout" }, { code: "forbidden" }],
+      inventoryOnly,
+    ],
+    [
+      "denied detail read with search available",
+      [{ code: "forbidden" }],
+      [...inventoryOnly, "search_memory"],
+    ],
+  ] as const)(
+    "keeps list-only Retry after a %s clears protected rows",
+    async (_case, detailErrors, supportedOperations) => {
+      const state = makeState({
+        supportedOperations: [...supportedOperations],
+      });
+      vi.spyOn(desktopApi, "state").mockResolvedValue(state);
+      const list = vi
+        .spyOn(desktopApi, "listMemories")
+        .mockResolvedValueOnce({ items: [privateRow], next_cursor: null })
+        .mockResolvedValueOnce({ items: [freshRow], next_cursor: null });
+      const detail = vi.spyOn(desktopApi, "atomicEntry");
+      for (const error of detailErrors) detail.mockRejectedValueOnce(error);
+
+      const user = userEvent.setup();
+      render(
+        <TooltipProvider>
+          <MemoryWorkspace state={state} language="en" />
+        </TooltipProvider>,
+      );
+      await user.click(
+        await screen.findByRole("button", { name: privateRow.text }),
+      );
+      if (detailErrors.length > 1) {
+        const panel = within(
+          await screen.findByRole("complementary", { name: "Memory details" }),
+        );
+        await user.click(await panel.findByRole("button", { name: "Retry" }));
+      }
+
+      expect(
+        await screen.findByText("This identity cannot perform this operation."),
+      ).toBeTruthy();
+      expect(
+        screen.queryByRole("button", { name: privateRow.text }),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("complementary", { name: "Memory details" }),
+      ).toBeNull();
+      expect(
+        screen.getByRole<HTMLInputElement>("textbox", {
+          name: "Search memories",
+        }).disabled,
+      ).toBe(!supportedOperations.includes("search_memory"));
+
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+
+      expect(
+        await screen.findByRole("button", { name: freshRow.text }),
+      ).toBeTruthy();
+      expect(list.mock.calls.map(([, , cursor]) => cursor)).toEqual([
+        null,
+        null,
+      ]);
+      expect(detail).toHaveBeenCalledTimes(detailErrors.length);
+      expect(
+        screen.queryByRole("complementary", { name: "Memory details" }),
+      ).toBeNull();
+    },
+  );
 });
